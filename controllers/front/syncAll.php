@@ -135,7 +135,9 @@ class ShoppingfeedSyncAllModuleFrontController extends ShoppingfeedCronControlle
             $processCron = new ReflectionMethod($cron, 'processCron');
             $processCron->setAccessible(true);
             $data = $processCron->invoke($cron, $data);
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
+            $this->handleProcessFailure($cron->processMonitor, $processName, $data, $e);
+
             throw new Exception('Process Monitor Failed.', 0, $e);
         }
 
