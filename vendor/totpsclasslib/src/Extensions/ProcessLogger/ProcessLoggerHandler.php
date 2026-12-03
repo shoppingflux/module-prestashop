@@ -46,6 +46,21 @@ class ProcessLoggerHandler
     private static $logs = [];
 
     /**
+     * PHP errors that stop the script
+     */
+    const FATAL_ERRORS = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
+
+    /**
+     * @var bool true once the shutdown function is registered
+     */
+    private static $isShutdownRegistered = false;
+
+    /**
+     * @var bool true between openLogger() and closeLogger()
+     */
+    private static $isOpened = false;
+
+    /**
      * Set process name and remove oldest logs
      *
      * @param ProcessMonitorHandler|null $process
@@ -53,7 +68,37 @@ class ProcessLoggerHandler
     public static function openLogger($process = null)
     {
         self::$process = $process;
+        self::$isOpened = true;
+        if (false === self::$isShutdownRegistered) {
+            register_shutdown_function([self::class, 'onShutdown']);
+            self::$isShutdownRegistered = true;
+        }
         self::autoErasingLogs();
+    }
+
+    /**
+     * Saves the logs still in memory when the script stops before closeLogger()
+     * (fatal error, max_execution_time, memory_limit, uncaught exception, exit),
+     * and logs the fatal error that stopped it.
+     * Nothing runs when the PHP process is killed (SIGKILL, PHP-FPM request_terminate_timeout).
+     */
+    public static function onShutdown()
+    {
+        try {
+            $error = error_get_last();
+            if (self::$isOpened && is_array($error) && ($error['type'] & self::FATAL_ERRORS)) {
+                self::logError(sprintf(
+                    'Process stopped by a PHP fatal error: %s in %s:%d',
+                    $error['message'],
+                    $error['file'],
+                    $error['line']
+                ));
+            }
+            self::$isOpened = false;
+            self::saveLogsInDb();
+        } catch (\Throwable $e) {
+            // Nothing more can be done while PHP is shutting down
+        }
     }
 
     /**
@@ -67,6 +112,7 @@ class ProcessLoggerHandler
         if (self::$process != null && false === empty($msg)) {
             self::logInfo($msg, self::$process->getProcessObjectModelName(), self::$process->getProcessObjectModelId()); // summary
         }
+        self::$isOpened = false;
         self::saveLogsInDb();
     }
 
