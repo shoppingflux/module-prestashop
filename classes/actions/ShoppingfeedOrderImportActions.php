@@ -990,6 +990,97 @@ class ShoppingfeedOrderImportActions extends DefaultActions
         return $ecotax;
     }
 
+    /**
+     * The marketplace gives the shipping tax as an amount rounded to the cent, so the rate computed
+     * from it is not a real rate (e.g. 1.11 / 5.79 = 19.171 % for a 19 % VAT), which ERPs reject.
+     * Returns the candidate rate that gives back the marketplace tax amount to the cent
+     * (the closest one, the first one on a tie), or the computed rate rounded to 2 decimals if none does.
+     *
+     * @param float $shippingTaxExcl shipping amount excluding tax
+     * @param float $shippingTax shipping tax amount
+     * @param float[] $candidateRates known tax rates, percent, by order of preference
+     *
+     * @return float tax rate, percent
+     */
+    public function resolveSfShippingTaxRate($shippingTaxExcl, $shippingTax, array $candidateRates)
+    {
+        $shippingTaxExcl = (float) $shippingTaxExcl;
+        $shippingTax = (float) $shippingTax;
+
+        if ($shippingTaxExcl <= 0) {
+            return 0.0;
+        }
+
+        $resolvedRate = null;
+        $resolvedGap = null;
+        foreach ($candidateRates as $candidateRate) {
+            $candidateRate = (float) $candidateRate;
+            if ($candidateRate <= 0) {
+                continue;
+            }
+            $gap = abs(Tools::ps_round($shippingTaxExcl * $candidateRate / 100, 2) - $shippingTax);
+            // one cent of rounding difference is accepted (+ epsilon for float precision)
+            if ($gap > 0.01 + 0.000001) {
+                continue;
+            }
+            if ($resolvedGap === null || $gap < $resolvedGap - 0.000001) {
+                $resolvedRate = $candidateRate;
+                $resolvedGap = $gap;
+            }
+        }
+
+        if ($resolvedRate !== null) {
+            return $resolvedRate;
+        }
+
+        $computedRate = Tools::ps_round($shippingTax / $shippingTaxExcl * 100, 2);
+        ProcessLoggerHandler::logInfo(
+            sprintf(
+                $this->logPrefix . $this->l('No known tax rate matches the shipping tax (%s on %s). Computed rate used: %s %%', 'ShoppingfeedOrderImportActions'),
+                $shippingTax,
+                $shippingTaxExcl,
+                $computedRate
+            ),
+            'Order',
+            isset($this->conveyor['id_order']) ? $this->conveyor['id_order'] : null
+        );
+
+        return $computedRate;
+    }
+
+    /**
+     * Tax rates the shipping tax may have been computed with: the carrier rate first,
+     * then the rates of the tax rules of the address country
+     *
+     * @param float $carrierTaxRate
+     * @param Address $address
+     *
+     * @return float[]
+     */
+    protected function getShippingTaxRateCandidates($carrierTaxRate, Address $address)
+    {
+        $candidates = [(float) $carrierTaxRate];
+
+        $query = new DbQuery();
+        $query->select('DISTINCT t.rate')
+            ->from('tax_rule', 'tr')
+            ->innerJoin('tax', 't', 't.id_tax = tr.id_tax')
+            ->innerJoin('tax_rules_group', 'trg', 'trg.id_tax_rules_group = tr.id_tax_rules_group')
+            ->where('tr.id_country = ' . (int) $address->id_country)
+            ->where('t.active = 1 AND t.deleted = 0')
+            ->where('trg.active = 1 AND trg.deleted = 0')
+            ->orderBy('t.rate DESC');
+        $rates = Db::getInstance()->executeS($query);
+
+        if (is_array($rates)) {
+            foreach ($rates as $rate) {
+                $candidates[] = (float) $rate['rate'];
+            }
+        }
+
+        return array_values(array_unique($candidates, SORT_REGULAR));
+    }
+
     public function recalculateOrderPrices()
     {
         /** @var ShoppingFeed\Sdk\Api\Order\OrderResource $apiOrder */
@@ -1200,25 +1291,40 @@ class ShoppingfeedOrderImportActions extends DefaultActions
             $address = new Address($psOrder->id_address_delivery);
         }
         $carrier_tax_rate = $carrier->getTaxesRate($address);
+        $psCarrierTaxRate = (float) $carrier_tax_rate;
         /* @phpstan-ignore-next-line */
         if ($skipTax === true) {
             $carrier_tax_rate = 0;
         }
+        $sfShippingTaxExcl = null;
+        $sfShippingTax = 0;
         /* @phpstan-ignore-next-line */
         if ($isUseSfTax && isset($additionalFields['shipping_tax'])) {
-            if ($additionalFields['shipping_tax'] > 0) {
+            $sfShippingTax = (float) $additionalFields['shipping_tax'];
+            if ($sfShippingTax > 0) {
                 if ($isAmountTaxIncl === true) {
-                    $carrier_tax_rate = $additionalFields['shipping_tax'] / ($paymentInformation['shippingAmount'] - $additionalFields['shipping_tax']) * 100;
+                    $sfShippingTaxExcl = (float) $paymentInformation['shippingAmount'] - $sfShippingTax;
                 /* @phpstan-ignore-next-line */
                 } else {
-                    $carrier_tax_rate = $additionalFields['shipping_tax'] / $paymentInformation['shippingAmount'] * 100;
+                    $sfShippingTaxExcl = (float) $paymentInformation['shippingAmount'];
                 }
+                $carrier_tax_rate = $this->resolveSfShippingTaxRate(
+                    $sfShippingTaxExcl,
+                    $sfShippingTax,
+                    $this->getShippingTaxRateCandidates($psCarrierTaxRate, $address)
+                );
             } else {
                 $carrier_tax_rate = 0;
             }
         }
 
-        if ($isAmountTaxIncl === true) {
+        /* @phpstan-ignore-next-line */
+        if ($sfShippingTaxExcl !== null) {
+            // The marketplace amounts are kept as they are: with a rounded tax amount,
+            // the amount excluding tax absorbs the rounding, not the tax rate
+            $total_shipping_tax_excl = Tools::ps_round($sfShippingTaxExcl, 2);
+            $total_shipping_tax_incl = Tools::ps_round($sfShippingTaxExcl + $sfShippingTax, 2);
+        } elseif ($isAmountTaxIncl === true) {
             $total_shipping_tax_excl = Tools::ps_round((float) $paymentInformation['shippingAmount'] / (1 + ($carrier_tax_rate / 100)), 2);
             $total_shipping_tax_incl = Tools::ps_round((float) $paymentInformation['shippingAmount'], 2);
         /* @phpstan-ignore-next-line */
