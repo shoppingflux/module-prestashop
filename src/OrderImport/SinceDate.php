@@ -27,7 +27,7 @@ class SinceDate implements SinceDateInterface
 {
     public const DATE_FORMAT_PS = 'Y-m-d';
 
-    public const DATE_FORMAT_SF = 'Y-m-dTH:i:s';
+    public const DATE_FORMAT_SF = 'Y-m-d\TH:i:s';
 
     public function get($format = self::DATE_FORMAT_PS, $id_shop = null)
     {

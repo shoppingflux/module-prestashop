@@ -75,7 +75,7 @@ class ProcessMonitorObjectModel extends ObjectModel
                 'type' => ObjectModel::TYPE_FLOAT,
                 'validate' => 'isUnsignedFloat',
                 'size' => 10,
-                'scale' => 6,
+                'scale' => 3,
             ),
             'active' => array(
                 'type' => ObjectModel::TYPE_BOOL,
