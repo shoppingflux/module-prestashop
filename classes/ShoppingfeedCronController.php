@@ -18,7 +18,9 @@
  */
 
 use ShoppingfeedAddon\Services\SfProcessMonitorHandler;
+use ShoppingfeedClasslib\Extensions\ProcessLogger\ProcessLoggerHandler;
 use ShoppingfeedClasslib\Extensions\ProcessMonitor\Controllers\Front\CronController;
+use ShoppingfeedClasslib\Extensions\ProcessMonitor\ProcessMonitorHandler;
 
 if (!defined('_PS_VERSION_')) {
     exit;
@@ -108,7 +110,9 @@ class ShoppingfeedCronController extends CronController
             );
 
             $data = $this->processCron($data);
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
+            $this->handleProcessFailure($this->processMonitor, $processName, $data, $e);
+
             throw new Exception('Process Monitor Failed.', 0, $e);
         }
 
@@ -116,5 +120,43 @@ class ShoppingfeedCronController extends CronController
 
         $return = ['success' => true];
         $this->ajaxDie(json_encode($return));
+    }
+
+    /**
+     * Logs the error and releases the lock of a process that failed,
+     * so the next cron run doesn't have to wait for the one-hour takeover.
+     *
+     * @param ProcessMonitorHandler $processMonitor
+     * @param string $processName
+     * @param mixed $data the process data read when locking, saved back as is
+     * @param Throwable $e
+     */
+    protected function handleProcessFailure($processMonitor, $processName, $data, Throwable $e)
+    {
+        try {
+            $rootCause = $e;
+            while ($rootCause->getPrevious() !== null) {
+                $rootCause = $rootCause->getPrevious();
+            }
+
+            ProcessLoggerHandler::addLog(
+                sprintf(
+                    'Process failed: %s: %s in %s:%d',
+                    get_class($rootCause),
+                    $rootCause->getMessage(),
+                    $rootCause->getFile(),
+                    $rootCause->getLine()
+                ),
+                $processMonitor->getProcessObjectModelName(),
+                $processMonitor->getProcessObjectModelId(),
+                $processName,
+                'error'
+            );
+            // Closing the logger also prevents its shutdown function from logging the rethrown error again
+            ProcessLoggerHandler::closeLogger();
+            $processMonitor->unlock(is_array($data) ? $data : []);
+        } catch (Throwable $cleanupError) {
+            // The original error is rethrown by the caller, it matters more than this one
+        }
     }
 }
